@@ -1,0 +1,16 @@
+webhook:
+  secret: test-secret
+  respond-2xx-on-failure: true
+
+spring:
+  datasource:
+    url: jdbc:sqlite:./local-db/account-webhook-test.db?busy_timeout=5000&journal_mode=WAL
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 1
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        dialect: org.hibernate.community.dialect.SQLiteDialect

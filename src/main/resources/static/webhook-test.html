@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Account Webhook Test</title>
+    <style>
+        body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; padding: 16px; line-height: 1.5; }
+        .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+        label { display: block; font-size: 12px; opacity: 0.8; margin-bottom: 4px; }
+        input, select, textarea, button { font: inherit; padding: 8px; }
+        input, select, textarea { width: 320px; max-width: 100%; }
+        textarea { width: 680px; max-width: 100%; height: 120px; }
+        button { cursor: pointer; }
+        pre { background: #111; color: #eee; padding: 12px; border-radius: 8px; overflow: auto; }
+        .hint { font-size: 12px; opacity: 0.75; margin-top: 6px; }
+        .ok { color: #1f9d55; }
+        .bad { color: #e02424; }
+        a { color: #2563eb; }
+        .box { border: 1px solid #ddd; border-radius: 10px; padding: 12px; margin-top: 12px; }
+    </style>
+</head>
+<body>
+<h1>Account Change Webhook Test</h1>
+
+<div class="box">
+    <div class="row">
+        <div>
+            <label>WEBHOOK_SECRET</label>
+            <input id="secret" type="password" value="test-secret" />
+            <div class="hint">서버 실행에 사용한 WEBHOOK_SECRET과 동일해야 합니다.</div>
+        </div>
+
+        <div>
+            <label>X-Event-Id</label>
+            <input id="eventId" type="text" />
+            <div class="hint">비워두면 자동 생성됩니다.</div>
+        </div>
+
+        <div>
+            <label>X-Event-Type</label>
+            <select id="eventType">
+                <option value="ACCOUNT_DELETED">ACCOUNT_DELETED</option>
+                <option value="EMAIL_FORWARDING_CHANGED">EMAIL_FORWARDING_CHANGED</option>
+                <option value="APPLE_ACCOUNT_DELETED">APPLE_ACCOUNT_DELETED</option>
+            </select>
+        </div>
+
+        <div>
+            <label>accountId (accountKey)</label>
+            <input id="accountId" type="text" value="acc-300" />
+        </div>
+    </div>
+
+    <div style="margin-top: 12px;">
+        <label>Request Body (Raw JSON)</label>
+        <textarea id="body"></textarea>
+        <div class="hint">
+            서명은 <b>이 Raw JSON 문자열의 바이트</b>로 계산됩니다. (서명/요청 본문이 1글자라도 달라지면 401)
+        </div>
+    </div>
+
+    <div class="row" style="margin-top: 12px;">
+        <button id="send">Send Webhook</button>
+        <button id="sendTwice">Send Twice (Same EventId)</button>
+        <button id="loadEvent">GET /inbox/events/{eventId}</button>
+        <button id="loadAccount">GET /accounts/{accountId}</button>
+    </div>
+
+    <div class="hint" style="margin-top: 10px;">
+        Webhook endpoint: <code>/webhooks/account-changes</code> (same-origin)
+    </div>
+</div>
+
+<div class="box">
+    <h3>Output</h3>
+    <pre id="out">Ready.</pre>
+    <div id="links" class="hint"></div>
+</div>
+
+<script>
+    // 초기값 세팅: eventId 자동 생성 + body 기본 생성
+    const $ = (id) => document.getElementById(id);
+    const out = $("out");
+    const links = $("links");
+
+    function genEventId() {
+        // 간단한 unique-ish id
+        return "evt-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+    }
+
+    function currentEventId() {
+        const v = $("eventId").value.trim();
+        return v.length > 0 ? v : genEventId();
+    }
+
+    function setDefaultBody() {
+        const accountId = $("accountId").value.trim() || "acc-300";
+        const eventType = $("eventType").value;
+
+        // 현재 서버 도메인 설계에 맞게 최소 필드만 포함
+        // EMAIL_FORWARDING_CHANGED가 email 값을 받는다면 여기서 추가로 넣어도 됩니다.
+        let bodyObj = { accountId };
+
+        // 필요 시 이벤트 타입별 기본 페이로드도 넣기
+        if (eventType === "EMAIL_FORWARDING_CHANGED") {
+            // 프로젝트 구현에 따라 달라질 수 있음 (예: enabled/email 등)
+            // 아래는 예시: enabled 플래그
+            bodyObj = { accountId, enabled: true };
+        }
+
+        $("body").value = JSON.stringify(bodyObj);
+    }
+
+    async function hmacSha256Base64(secret, messageUtf8) {
+        const enc = new TextEncoder();
+        const key = await crypto.subtle.importKey(
+            "raw",
+            enc.encode(secret),
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign"]
+        );
+        const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(messageUtf8));
+        // Base64 encode
+        const bytes = new Uint8Array(sigBuf);
+        let bin = "";
+        for (const b of bytes) bin += String.fromCharCode(b);
+        return btoa(bin);
+    }
+
+    function write(s, cls) {
+        out.innerHTML = cls ? `<span class="${cls}">${escapeHtml(s)}</span>` : escapeHtml(s);
+    }
+
+    function append(s) {
+        out.textContent += s;
+    }
+
+    function escapeHtml(str) {
+        return String(str)
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;");
+    }
+
+    async function sendWebhook({ reuseEventId = false } = {}) {
+        const secret = $("secret").value;
+        const eventType = $("eventType").value;
+
+        const eventId = reuseEventId ? $("eventId").value.trim() : currentEventId();
+        $("eventId").value = eventId; // 화면에도 고정
+
+        // IMPORTANT: signature is computed from the exact raw JSON string bytes we send.
+        const bodyRaw = $("body").value;
+        if (!bodyRaw || !bodyRaw.trim()) {
+            write("Body is empty. Please input JSON.", "bad");
+            return;
+        }
+
+        const base64 = await hmacSha256Base64(secret, bodyRaw);
+
+        // Server expects: "sha256=<base64>"
+        const signatureHeader = `sha256=${base64}`;
+
+        write(`Sending...\n\nX-Event-Id: ${eventId}\nX-Event-Type: ${eventType}\nX-Signature: ${signatureHeader}\nBody: ${bodyRaw}\n`);
+
+        let res, txt;
+        try {
+            res = await fetch("/webhooks/account-changes", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Event-Id": eventId,
+                    "X-Event-Type": eventType,
+                    "X-Signature": signatureHeader
+                },
+                body: bodyRaw
+            });
+            txt = await res.text();
+        } catch (e) {
+            write(`Fetch failed: ${e}`, "bad");
+            return;
+        }
+
+        const cls = res.status >= 200 && res.status < 300 ? "ok" : "bad";
+        write(`Status: ${res.status}\n\nResponse:\n${txt || "(empty)"}\n`, cls);
+
+        const accountId = $("accountId").value.trim();
+        links.innerHTML = `
+        <div>Quick links:</div>
+        <div>- <a href="/inbox/events/${encodeURIComponent(eventId)}" target="_blank">/inbox/events/${escapeHtml(eventId)}</a></div>
+        <div>- <a href="/accounts/${encodeURIComponent(accountId)}" target="_blank">/accounts/${escapeHtml(accountId)}</a></div>
+      `;
+    }
+
+    async function loadInboxEvent() {
+        const eventId = $("eventId").value.trim();
+        if (!eventId) { write("eventId is empty.", "bad"); return; }
+
+        const res = await fetch(`/inbox/events/${encodeURIComponent(eventId)}`);
+        const txt = await res.text();
+        const cls = res.status === 200 ? "ok" : "bad";
+        write(`GET /inbox/events/${eventId}\nStatus: ${res.status}\n\n${txt || "(empty)"}`, cls);
+    }
+
+    async function loadAccount() {
+        const accountId = $("accountId").value.trim();
+        if (!accountId) { write("accountId is empty.", "bad"); return; }
+
+        const res = await fetch(`/accounts/${encodeURIComponent(accountId)}`);
+        const txt = await res.text();
+        const cls = res.status === 200 ? "ok" : "bad";
+        write(`GET /accounts/${accountId}\nStatus: ${res.status}\n\n${txt || "(empty)"}`, cls);
+    }
+
+    $("send").addEventListener("click", () => sendWebhook({ reuseEventId: false }));
+    $("sendTwice").addEventListener("click", async () => {
+        // same eventId twice
+        await sendWebhook({ reuseEventId: false });
+        await sendWebhook({ reuseEventId: true });
+    });
+    $("loadEvent").addEventListener("click", loadInboxEvent);
+    $("loadAccount").addEventListener("click", loadAccount);
+
+    $("eventType").addEventListener("change", setDefaultBody);
+    $("accountId").addEventListener("change", setDefaultBody);
+
+    // init
+    $("eventId").value = genEventId();
+    setDefaultBody();
+</script>
+</body>
+</html>

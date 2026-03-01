@@ -1,0 +1,20 @@
+server:
+  port: 8080
+
+webhook:
+  secret: ${WEBHOOK_SECRET:test-secret}
+  # 공급자가 2xx면 재전송 멈추는 경우가 많아서, 실패해도 200을 주고 내부 상태만 FAILED로 기록하는 정책을 추천
+  respond-2xx-on-failure: true
+
+spring:
+  datasource:
+    url: jdbc:sqlite:./local-db/account-webhook.db
+    driver-class-name: org.sqlite.JDBC
+  jpa:
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        dialect: org.hibernate.community.dialect.SQLiteDialect
+        format_sql: true
+        show_sql: false
